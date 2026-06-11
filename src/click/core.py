@@ -1578,6 +1578,38 @@ class Command:
         rv = shell_complete(self, ctx_args, prog_name, complete_var, instruction)
         sys.exit(rv)
 
+    def parse_plan(
+        self,
+        args: cabc.Sequence[str],
+        prog_name: str | None = None,
+        **extra: t.Any,
+    ) -> ParsePlan:
+        """Parse the given arguments without invoking any callbacks and
+        return a :class:`ParsePlan` describing which commands were matched,
+        what each parameter resolved to, and where each value came from
+        (:class:`ParameterSource`).
+
+        This reuses the same parsing pipeline as :meth:`make_context`, so
+        the resolved values are identical to what :meth:`invoke` would see.
+
+        Works for plain :class:`Command`, :class:`Group`, and chain-mode
+        groups — all go through the same code path.
+
+        :param args: the arguments to parse.
+        :param prog_name: the program name for the top-level context.
+            Defaults to :attr:`name` or ``"root"``.
+        :param extra: extra keyword arguments forwarded to the context
+            constructor.  See :class:`Context` for more information.
+
+        .. versionadded:: 8.5
+        """
+        if prog_name is None:
+            prog_name = self.name or "root"
+        ctx = self.make_context(prog_name, list(args), **extra)
+        entries: list[ParsePlanEntry] = []
+        _collect_plan_entries(self, ctx, entries)
+        return ParsePlan(entries)
+
     def __call__(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
         """Alias for :meth:`main`."""
         return self.main(*args, **kwargs)
@@ -3650,6 +3682,250 @@ class Argument(Parameter):
 
     def add_to_parser(self, parser: _OptionParser, ctx: Context) -> None:
         parser.add_argument(dest=self.name, nargs=self.nargs, obj=self)
+
+
+class ParsedParam:
+    """A single parameter's resolved value and its source.
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("name", "value", "source", "param_type", "opts")
+
+    name: str
+    """The parameter name."""
+    value: t.Any
+    """The resolved value after type conversion."""
+    source: ParameterSource
+    """Where the value came from."""
+    param_type: str
+    """``"option"`` or ``"argument"``."""
+    opts: list[str]
+    """The option strings declared for this parameter (e.g.
+    ``["-v", "--verbose"]``).  Empty for arguments."""
+
+    def __init__(
+        self,
+        name: str,
+        value: t.Any,
+        source: ParameterSource,
+        param_type: str,
+        opts: list[str],
+    ) -> None:
+        self.name = name
+        self.value = value
+        self.source = source
+        self.param_type = param_type
+        self.opts = opts
+
+    def __repr__(self) -> str:
+        return (
+            f"ParsedParam(name={self.name!r}, value={self.value!r},"
+            f" source={self.source!r}, param_type={self.param_type!r},"
+            f" opts={self.opts!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ParsedParam):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.value == other.value
+            and self.source == other.source
+            and self.param_type == other.param_type
+            and self.opts == other.opts
+        )
+
+
+class ParsePlanEntry:
+    """One command's resolved parameters inside a :class:`ParsePlan`.
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("command_path", "command", "params")
+
+    command_path: str
+    """The full command path (e.g. ``"cli deploy"``)."""
+    command: Command
+    """The :class:`Command` object that was matched."""
+    params: dict[str, ParsedParam]
+    """Map of parameter names to their resolved details."""
+
+    def __init__(
+        self,
+        command_path: str,
+        command: Command,
+        params: dict[str, ParsedParam],
+    ) -> None:
+        self.command_path = command_path
+        self.command = command
+        self.params = params
+
+    def __repr__(self) -> str:
+        return (
+            f"ParsePlanEntry(command_path={self.command_path!r},"
+            f" command={self.command!r}, params={self.params!r})"
+        )
+
+
+class ParsePlan:
+    """The result of :meth:`Command.parse_plan` — a complete picture of how
+    a CLI invocation would be parsed, without executing any callbacks.
+
+    Each entry corresponds to one command in the invocation chain (the
+    root command plus any resolved subcommands).
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("entries",)
+
+    def __init__(self, entries: list[ParsePlanEntry]) -> None:
+        #: The ordered list of :class:`ParsePlanEntry` objects, one per
+        #: matched command starting from the root.
+        self.entries = entries
+
+    def to_dict(self) -> list[dict[str, t.Any]]:
+        """Return a JSON-serializable representation of the plan."""
+        result: list[dict[str, t.Any]] = []
+        for entry in self.entries:
+            params: dict[str, t.Any] = {}
+            for name, pp in entry.params.items():
+                params[name] = {
+                    "name": pp.name,
+                    "value": pp.value,
+                    "source": pp.source.name,
+                    "param_type": pp.param_type,
+                    "opts": pp.opts,
+                }
+            result.append(
+                {
+                    "command_path": entry.command_path,
+                    "params": params,
+                }
+            )
+        return result
+
+    def format(self) -> str:
+        """Return a human-readable multi-line summary of the plan."""
+        lines: list[str] = ["Parse Plan", "=" * 10, ""]
+
+        for i, entry in enumerate(self.entries):
+            indent = "  " * i
+            prefix = "Subcommand" if i > 0 else "Command"
+            lines.append(f"{indent}{prefix}: {entry.command_path}")
+
+            if not entry.params:
+                lines.append(f"{indent}  (no parameters)")
+                lines.append("")
+                continue
+
+            param_labels: list[str] = []
+            for pp in entry.params.values():
+                if pp.param_type == "option" and pp.opts:
+                    param_labels.append("/".join(pp.opts))
+                else:
+                    param_labels.append(pp.name.upper())
+
+            max_param = max(len(p) for p in param_labels)
+            max_value = max(len(repr(pp.value)) for pp in entry.params.values())
+
+            lines.append(
+                f"{indent}  {'Parameter':<{max_param}}"
+                f"  {'Value':<{max_value}}"
+                f"  Source"
+            )
+            lines.append(
+                f"{indent}  {'-' * max_param}"
+                f"  {'-' * max_value}"
+                f"  {'-' * 11}"
+            )
+
+            for pp, label in zip(entry.params.values(), param_labels):
+                val_repr = repr(pp.value)
+                lines.append(
+                    f"{indent}  {label:<{max_param}}"
+                    f"  {val_repr:<{max_value}}"
+                    f"  {pp.source.name}"
+                )
+
+            lines.append("")
+
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        paths = [e.command_path for e in self.entries]
+        return f"<ParsePlan {paths!r}>"
+
+
+def _build_plan_entry(ctx: Context) -> ParsePlanEntry:
+    """Build a :class:`ParsePlanEntry` from a fully parsed context.
+
+    :meta private:
+    """
+    params: dict[str, ParsedParam] = {}
+    for param in ctx.command.get_params(ctx):
+        if not param.expose_value:
+            continue
+        name = param.name
+        value = ctx.params.get(name)
+        source = ctx.get_parameter_source(name) or ParameterSource.DEFAULT
+        params[name] = ParsedParam(
+            name=name,
+            value=value,
+            source=source,
+            param_type=param.param_type_name,
+            opts=param.opts,
+        )
+    return ParsePlanEntry(
+        command_path=ctx.command_path,
+        command=ctx.command,
+        params=params,
+    )
+
+
+def _collect_plan_entries(
+    cmd: Command, ctx: Context, entries: list[ParsePlanEntry]
+) -> None:
+    """Recursively collect :class:`ParsePlanEntry` objects from *cmd* and
+    its subcommands (if *cmd* is a :class:`Group`).
+
+    :meta private:
+    """
+    entries.append(_build_plan_entry(ctx))
+
+    if not isinstance(cmd, Group):
+        return
+
+    sub_args = [*ctx._protected_args, *ctx.args]
+    if not sub_args:
+        return
+
+    ctx._protected_args = []
+    ctx.args = []
+
+    if not cmd.chain:
+        cmd_name, sub_cmd, sub_args = cmd.resolve_command(ctx, sub_args)
+        if sub_cmd is not None:
+            sub_ctx = sub_cmd.make_context(
+                cmd_name, sub_args, parent=ctx  # type: ignore[arg-type]
+            )
+            _collect_plan_entries(sub_cmd, sub_ctx, entries)
+    else:
+        while sub_args:
+            cmd_name, sub_cmd, sub_args = cmd.resolve_command(ctx, sub_args)
+            if sub_cmd is None:
+                break
+            sub_ctx = sub_cmd.make_context(
+                cmd_name,  # type: ignore[arg-type]
+                sub_args,
+                parent=ctx,
+                allow_extra_args=True,
+                allow_interspersed_args=False,
+            )
+            entries.append(_build_plan_entry(sub_ctx))
+            sub_args, sub_ctx.args = sub_ctx.args, []
 
 
 def __getattr__(name: str) -> object:
