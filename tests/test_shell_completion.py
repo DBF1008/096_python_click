@@ -11,6 +11,7 @@ from click.core import Command
 from click.core import Group
 from click.core import Option
 from click.shell_completion import add_completion_class
+from click.shell_completion import CompletionCache
 from click.shell_completion import CompletionItem
 from click.shell_completion import FishComplete
 from click.shell_completion import shell_complete
@@ -585,3 +586,188 @@ def test_fish_format_completion_escapes_help():
     # The newline is escaped to the literal characters backslash-n and the tab
     # becomes a space, so each completion stays on one line for fish.
     assert fc.format_completion(item) == "plain,--at\tfirst\\nsecond third"
+
+
+# ---------- CompletionCache tests ----------
+
+
+def test_cache_basic_hit_miss():
+    """Same args+incomplete produces a cache hit; different produces a miss."""
+    cli = Group("cli", commands=[Command("alpha"), Command("beta")])
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    # First call: miss
+    comp.get_completions([], "")
+    assert cache.stats["misses"] == 1
+    assert cache.stats["hits"] == 0
+
+    # Same call: hit
+    comp.get_completions([], "")
+    assert cache.stats["hits"] == 1
+    assert cache.stats["misses"] == 1
+
+    # Different incomplete: miss
+    comp.get_completions([], "a")
+    assert cache.stats["misses"] == 2
+    assert cache.stats["hits"] == 1
+
+    # Different args: miss
+    comp.get_completions(["alpha"], "")
+    assert cache.stats["misses"] == 3
+    assert cache.stats["hits"] == 1
+
+
+def test_cache_stats():
+    """Cache stats accurately reflect operations."""
+    cli = Command("cli", params=[Option(["--name"])])
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    assert cache.stats == {"hits": 0, "misses": 0, "size": 0, "version": 0}
+
+    comp.get_completions([], "--")
+    assert cache.stats["size"] == 1
+    assert cache.stats["version"] == 0
+
+    comp.get_completions([], "--")
+    assert cache.stats["size"] == 1  # no new entry
+    assert cache.stats["hits"] == 1
+
+
+def test_cache_invalidate():
+    """After invalidate(), previously cached results are missed."""
+    cli = Group("cli", commands=[Command("x"), Command("y")])
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    comp.get_completions([], "")
+    assert cache.stats["misses"] == 1
+
+    comp.get_completions([], "")
+    assert cache.stats["hits"] == 1
+
+    cache.invalidate()
+    assert cache.stats["version"] == 1
+    assert cache.stats["size"] == 0
+
+    # After invalidation: miss again
+    comp.get_completions([], "")
+    assert cache.stats["misses"] == 2
+    assert cache.stats["hits"] == 1
+
+
+def test_cache_clear():
+    """clear() resets entries, counters, and bumps version."""
+    cli = Group("cli", commands=[Command("a"), Command("b")])
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    comp.get_completions([], "")
+    comp.get_completions([], "")
+    assert cache.stats["hits"] == 1
+    assert cache.stats["misses"] == 1
+    assert cache.stats["size"] == 1
+
+    cache.clear()
+    assert cache.stats == {"hits": 0, "misses": 0, "size": 0, "version": 1}
+
+
+def test_cache_chained_groups():
+    """Cache correctly handles chained group sibling availability changes."""
+    cli = Group(
+        "cli",
+        chain=True,
+        commands=[Command("set"), Command("start"), Command("get")],
+    )
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    # Initial completions include all three
+    result1 = comp.get_completions([], "")
+    words1 = [c.value for c in result1]
+    assert "set" in words1 and "start" in words1 and "get" in words1
+    assert cache.stats["misses"] == 1
+
+    # After 'set' is consumed, siblings change — different args → miss
+    result2 = comp.get_completions(["set"], "")
+    words2 = [c.value for c in result2]
+    assert "set" not in words2
+    assert "start" in words2
+    assert cache.stats["misses"] == 2
+
+    # Re-querying ["set"], "" should hit
+    comp.get_completions(["set"], "")
+    assert cache.stats["hits"] == 1
+
+
+def test_cache_dynamic_commands():
+    """Explicit invalidation picks up changes from dynamic list_commands."""
+    commands_list = ["alpha"]
+
+    class DynamicGroup(Group):
+        def list_commands(self, ctx):
+            return list(commands_list)
+
+        def get_command(self, ctx, name):
+            if name in commands_list:
+                return Command(name)
+            return None
+
+    cli = DynamicGroup("cli")
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    result1 = [c.value for c in comp.get_completions([], "")]
+    assert result1 == ["alpha"]
+
+    # Dynamically add a command
+    commands_list.append("beta")
+
+    # Without invalidation, cache returns stale data
+    result2 = [c.value for c in comp.get_completions([], "")]
+    assert result2 == ["alpha"]
+    assert cache.stats["hits"] == 1
+
+    # After invalidation, new command appears
+    cache.invalidate()
+    result3 = [c.value for c in comp.get_completions([], "")]
+    assert "beta" in result3
+    assert cache.stats["misses"] == 2
+
+
+def test_cache_no_context_leakage():
+    """Completions from one context never appear in another's results."""
+    cli = Group(
+        "cli",
+        commands=[
+            Group("sub1", commands=[Command("unique1")]),
+            Group("sub2", commands=[Command("unique2")]),
+        ],
+    )
+    cache = CompletionCache()
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+
+    sub1_words = [c.value for c in comp.get_completions(["sub1"], "")]
+    sub2_words = [c.value for c in comp.get_completions(["sub2"], "")]
+
+    assert "unique1" in sub1_words
+    assert "unique2" not in sub1_words
+    assert "unique2" in sub2_words
+    assert "unique1" not in sub2_words
+    assert cache.stats["misses"] == 2
+
+
+def test_cache_optional():
+    """Without cache, behavior is identical to before."""
+    cli = Group("cli", commands=[Command("a"), Command("b")])
+
+    # Standard helper creates ShellComplete without cache
+    result_no_cache = _get_words(cli, [], "")
+    assert result_no_cache == ["a", "b"]
+
+    # Explicit None cache
+    comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=None)
+    result_explicit_none = [c.value for c in comp.get_completions([], "")]
+    assert result_explicit_none == ["a", "b"]
+

@@ -92,6 +92,126 @@ class CompletionItem:
         return self._info.get(name)
 
 
+class CompletionCache:
+    """Observable cache for shell completion results.
+
+    Caches :class:`CompletionItem` lists keyed by the combination of
+    complete args, incomplete value, and a source key identifying which
+    Click object generates the completions.  This prevents redundant
+    expensive ``shell_complete`` calls during interactive tab completion
+    sessions where the user may press Tab repeatedly with the same input.
+
+    The cache is **off by default**.  Pass an instance to
+    :class:`ShellComplete` to enable it::
+
+        from click.shell_completion import CompletionCache, ShellComplete
+
+        cache = CompletionCache()
+        comp = ShellComplete(cli, {}, "cli", "_CLI_COMPLETE", cache=cache)
+        items = comp.get_completions([], "")
+        print(cache.stats)  # {"hits": 0, "misses": 1, "size": 1, "version": 0}
+
+    Observability is provided via :attr:`stats`, which returns hit/miss
+    counts, current size, and version number.  Tests can inspect these
+    to verify caching behaviour.
+
+    Call :meth:`invalidate` when dynamic command lists change (e.g. after
+    modifying a :meth:`~click.Group.list_commands` override's backing data).
+
+    .. versionadded:: 8.5
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[
+            tuple[tuple[str, ...], str, tuple[str, ...]], list[CompletionItem]
+        ] = {}
+        self._hits: int = 0
+        self._misses: int = 0
+        self._version: int = 0
+
+    def lookup(
+        self,
+        args: tuple[str, ...],
+        incomplete: str,
+        source_key: tuple[str, ...],
+    ) -> list[CompletionItem] | None:
+        """Look up cached completions.
+
+        :param args: Complete args as a tuple (hashable).
+        :param incomplete: The incomplete string being completed.
+        :param source_key: Tuple identifying the completion source object.
+        :returns: Cached list of :class:`CompletionItem`, or ``None`` on
+            miss.
+        """
+        key = (args, incomplete, source_key)
+        result = self._entries.get(key)
+
+        if result is not None:
+            self._hits += 1
+            # Return a copy to prevent callers from mutating cached data.
+            return list(result)
+
+        self._misses += 1
+        return None
+
+    def store(
+        self,
+        args: tuple[str, ...],
+        incomplete: str,
+        source_key: tuple[str, ...],
+        items: list[CompletionItem],
+    ) -> None:
+        """Store completion results in the cache.
+
+        :param args: Complete args as a tuple (hashable).
+        :param incomplete: The incomplete string being completed.
+        :param source_key: Tuple identifying the completion source object.
+        :param items: List of :class:`CompletionItem` to cache.
+        """
+        key = (args, incomplete, source_key)
+        # Store a copy to decouple from the caller's list.
+        self._entries[key] = list(items)
+
+    def invalidate(self) -> None:
+        """Invalidate all cached entries.
+
+        Bumps the internal version counter and clears all entries.  Use
+        this when dynamic command lists change (e.g. after modifying a
+        :meth:`~click.Group.list_commands` override's backing data).
+        """
+        self._version += 1
+        self._entries.clear()
+
+    def clear(self) -> None:
+        """Clear all entries and reset counters.
+
+        Like :meth:`invalidate` but also resets hit/miss statistics.
+        """
+        self._version += 1
+        self._entries.clear()
+        self._hits = 0
+        self._misses = 0
+
+    @property
+    def stats(self) -> dict[str, int]:
+        """Observable cache statistics.
+
+        Returns a dict with keys:
+
+        -   ``hits``: Number of cache hits.
+        -   ``misses``: Number of cache misses.
+        -   ``size``: Current number of cached entries.
+        -   ``version``: Monotonically increasing version, bumped on
+            :meth:`invalidate` or :meth:`clear`.
+        """
+        return {
+            "hits": self._hits,
+            "misses": self._misses,
+            "size": len(self._entries),
+            "version": self._version,
+        }
+
+
 # Only Bash >= 4.4 has the nosort option.
 _SOURCE_BASH = """\
 %(complete_func)s() {
@@ -207,8 +327,14 @@ class ShellComplete:
     :param prog_name: Name of the executable in the shell.
     :param complete_var: Name of the environment variable that holds
         the completion instruction.
+    :param cache: Optional :class:`CompletionCache` instance to cache
+        completion results. Pass ``None`` (the default) to disable
+        caching.
 
     .. versionadded:: 8.0
+
+    .. versionchanged:: 8.5
+        Added the ``cache`` parameter.
     """
 
     name: t.ClassVar[str]
@@ -226,6 +352,7 @@ class ShellComplete:
     ctx_args: cabc.MutableMapping[str, t.Any]
     prog_name: str
     complete_var: str
+    cache: CompletionCache | None
 
     def __init__(
         self,
@@ -233,11 +360,14 @@ class ShellComplete:
         ctx_args: cabc.MutableMapping[str, t.Any],
         prog_name: str,
         complete_var: str,
+        *,
+        cache: CompletionCache | None = None,
     ) -> None:
         self.cli = cli
         self.ctx_args = ctx_args
         self.prog_name = prog_name
         self.complete_var = complete_var
+        self.cache = cache
 
     @property
     def func_name(self) -> str:
@@ -279,12 +409,36 @@ class ShellComplete:
         from the complete args. Call that object's ``shell_complete``
         method to get the completions for the incomplete value.
 
+        When a :class:`CompletionCache` is configured, results are cached
+        and subsequent identical requests are served from the cache.
+
         :param args: List of complete args before the incomplete value.
         :param incomplete: Value being completed. May be empty.
         """
+        if self.cache is None:
+            # Fast path: no caching overhead whatsoever.
+            ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
+            obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
+            return obj.shell_complete(ctx, incomplete)
+
+        # Snapshot originals before resolution mutates them
+        # (_resolve_incomplete may append to args when splitting --opt=val).
+        cache_args = tuple(args)
+        cache_incomplete = incomplete
+
+        # Resolve to determine the source object (needed for source_key).
         ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
         obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
-        return obj.shell_complete(ctx, incomplete)
+
+        source_key = _make_source_key(ctx, obj)
+        cached = self.cache.lookup(cache_args, cache_incomplete, source_key)
+
+        if cached is not None:
+            return cached
+
+        results = obj.shell_complete(ctx, incomplete)
+        self.cache.store(cache_args, cache_incomplete, source_key, results)
+        return results
 
     def format_completion(self, item: CompletionItem) -> str:
         """Format a completion item into the form recognized by the
@@ -679,3 +833,33 @@ def _resolve_incomplete(
     # There were no unparsed arguments, the command may be a group that
     # will provide command name completions.
     return ctx.command, incomplete
+
+
+def _make_source_key(ctx: Context, obj: Command | Parameter) -> tuple[str, ...]:
+    """Compute a hashable key identifying which Click object will
+    generate completions.
+
+    :param ctx: Resolved context hierarchy.
+    :param obj: The Command or Parameter returned by
+        :func:`_resolve_incomplete`.
+    :returns: A tuple uniquely identifying the completion source.
+
+    For commands, the key includes the full command path from root
+    to distinguish identically-named commands in different groups.
+    For parameters, the key includes the parameter name and the
+    owning command path.
+    """
+    parts: list[str] = []
+    c: Context | None = ctx
+
+    while c is not None:
+        parts.append(c.command.name or "")
+        c = c.parent
+
+    cmd_path = ".".join(reversed(parts))
+
+    if isinstance(obj, Command):
+        return ("command", cmd_path)
+
+    param_type = "option" if isinstance(obj, Option) else "argument"
+    return (param_type, cmd_path, obj.name)
