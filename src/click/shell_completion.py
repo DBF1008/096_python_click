@@ -198,6 +198,45 @@ complete --no-files --command %(prog_name)s --arguments \
 """
 
 
+class CompletionCache:
+    """Optional cache for :meth:`ShellComplete.get_completions` results.
+
+    Avoids re-traversing large command trees when the same ``(args,
+    incomplete)`` pair is requested repeatedly.  The cache automatically
+    invalidates when ``ctx_args`` identity changes and skips caching for
+    groups whose :meth:`~Group.list_commands` is overridden (dynamic
+    command lists).
+
+    :param maxsize: Maximum number of entries to keep.  0 means
+        unlimited.  When the limit is exceeded the entire cache is
+        cleared to avoid unbounded growth.
+
+    Observable counters :attr:`hits` and :attr:`misses` let tests assert
+    on cache behaviour.
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("_store", "_ctx_args_id", "hits", "misses", "maxsize")
+
+    def __init__(self, maxsize: int = 0) -> None:
+        self._store: dict[tuple[tuple[str, ...], str], list[CompletionItem]] = {}
+        self._ctx_args_id: int | None = None
+        self.hits: int = 0
+        self.misses: int = 0
+        self.maxsize: int = maxsize
+
+    def clear(self) -> None:
+        """Remove all cached entries and reset the context anchor."""
+        self._store.clear()
+        self._ctx_args_id = None
+
+    def reset_stats(self) -> None:
+        """Reset :attr:`hits` and :attr:`misses` to zero."""
+        self.hits = 0
+        self.misses = 0
+
+
 class ShellComplete:
     """Base class for providing shell completion support. A subclass for
     a given shell will override attributes and methods to implement the
@@ -207,6 +246,9 @@ class ShellComplete:
     :param prog_name: Name of the executable in the shell.
     :param complete_var: Name of the environment variable that holds
         the completion instruction.
+    :param cache: Optional :class:`CompletionCache` instance.  When
+        provided, :meth:`get_completions` will use it to avoid
+        redundant command-tree traversals.
 
     .. versionadded:: 8.0
     """
@@ -233,11 +275,13 @@ class ShellComplete:
         ctx_args: cabc.MutableMapping[str, t.Any],
         prog_name: str,
         complete_var: str,
+        cache: CompletionCache | None = None,
     ) -> None:
         self.cli = cli
         self.ctx_args = ctx_args
         self.prog_name = prog_name
         self.complete_var = complete_var
+        self._cache = cache
 
     @property
     def func_name(self) -> str:
@@ -279,12 +323,51 @@ class ShellComplete:
         from the complete args. Call that object's ``shell_complete``
         method to get the completions for the incomplete value.
 
+        When a :class:`CompletionCache` is attached, results are looked
+        up by ``(args, incomplete)`` before doing any traversal.  The
+        cache is automatically skipped for groups whose
+        :meth:`~Group.list_commands` is overridden so that dynamic
+        command lists always reflect the latest state.
+
         :param args: List of complete args before the incomplete value.
         :param incomplete: Value being completed. May be empty.
         """
+        cache = self._cache
+
+        if cache is not None:
+            ctx_id = id(self.ctx_args)
+
+            if cache._ctx_args_id is not None and cache._ctx_args_id != ctx_id:
+                cache.clear()
+
+            cache._ctx_args_id = ctx_id
+
+            cache_key: tuple[tuple[str, ...], str] = (tuple(args), incomplete)
+            cached = cache._store.get(cache_key)
+
+            if cached is not None:
+                cache.hits += 1
+                return cached
+
+            cache.misses += 1
+
         ctx = _resolve_context(self.cli, self.ctx_args, self.prog_name, args)
         obj, incomplete = _resolve_incomplete(ctx, args, incomplete)
-        return obj.shell_complete(ctx, incomplete)
+        completions = obj.shell_complete(ctx, incomplete)
+
+        if cache is not None:
+            cmd = ctx.command
+
+            if not (
+                isinstance(cmd, Group)
+                and type(cmd).list_commands is not Group.list_commands
+            ):
+                if cache.maxsize and len(cache._store) >= cache.maxsize:
+                    cache._store.clear()
+
+                cache._store[cache_key] = completions
+
+        return completions
 
     def format_completion(self, item: CompletionItem) -> str:
         """Format a completion item into the form recognized by the

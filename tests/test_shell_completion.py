@@ -11,6 +11,7 @@ from click.core import Command
 from click.core import Group
 from click.core import Option
 from click.shell_completion import add_completion_class
+from click.shell_completion import CompletionCache
 from click.shell_completion import CompletionItem
 from click.shell_completion import FishComplete
 from click.shell_completion import shell_complete
@@ -585,3 +586,202 @@ def test_fish_format_completion_escapes_help():
     # The newline is escaped to the literal characters backslash-n and the tab
     # becomes a space, so each completion stays on one line for fish.
     assert fc.format_completion(item) == "plain,--at\tfirst\\nsecond third"
+
+
+# --- CompletionCache tests ---
+
+
+def _cached_words(cli, args, incomplete, cache):
+    comp = ShellComplete(cli, {}, cli.name, "_CLICK_COMPLETE", cache=cache)
+    return [c.value for c in comp.get_completions(args, incomplete)]
+
+
+class TestCompletionCacheHitMiss:
+    def test_second_identical_call_hits(self):
+        cli = Group("cli", commands=[Command("x"), Command("y")])
+        cache = CompletionCache()
+        _cached_words(cli, [], "", cache)
+        _cached_words(cli, [], "", cache)
+        assert cache.hits == 1
+        assert cache.misses == 1
+
+    def test_different_args_miss(self):
+        cli = Group(
+            "cli",
+            commands=[Command("sub", params=[Option(["-a"])])],
+        )
+        cache = CompletionCache()
+        _cached_words(cli, [], "", cache)
+        _cached_words(cli, ["sub"], "-", cache)
+        assert cache.hits == 0
+        assert cache.misses == 2
+
+    def test_different_incomplete_miss(self):
+        cli = Command("cli", params=[Option(["-t", "--test"]), Option(["-v", "--verbose"])])
+        cache = CompletionCache()
+        w1 = _cached_words(cli, [], "-", cache)
+        w2 = _cached_words(cli, [], "--t", cache)
+        assert cache.hits == 0
+        assert cache.misses == 2
+        assert "--test" in w1
+        assert w2 == ["--test"]
+
+
+class TestCompletionCacheNoStaleLeak:
+    def test_changed_args_returns_fresh_results(self):
+        cli = Group(
+            "cli",
+            commands=[
+                Command("a", params=[Option(["-x"])]),
+                Command("b", params=[Option(["-y"])]),
+            ],
+        )
+        cache = CompletionCache()
+        words_root = _cached_words(cli, [], "", cache)
+        words_a = _cached_words(cli, ["a"], "-", cache)
+        words_b = _cached_words(cli, ["b"], "-", cache)
+        assert "a" in words_root and "b" in words_root
+        assert "-x" in words_a and "-y" not in words_a
+        assert "-y" in words_b and "-x" not in words_b
+
+    def test_ctx_args_change_invalidates_cache(self):
+        def complete_from_obj(ctx, param, incomplete):
+            return ctx.obj["items"]
+
+        cli = Command("cli", params=[Argument("x", shell_complete=complete_from_obj)])
+        cache = CompletionCache()
+
+        ctx_args_1 = {"obj": {"items": ["alpha", "beta"]}}
+        comp1 = ShellComplete(cli, ctx_args_1, "cli", "_CLICK_COMPLETE", cache=cache)
+        r1 = [c.value for c in comp1.get_completions([], "")]
+
+        ctx_args_2 = {"obj": {"items": ["gamma"]}}
+        comp2 = ShellComplete(cli, ctx_args_2, "cli", "_CLICK_COMPLETE", cache=cache)
+        r2 = [c.value for c in comp2.get_completions([], "")]
+
+        assert r1 == ["alpha", "beta"]
+        assert r2 == ["gamma"]
+        assert cache.misses == 2
+
+
+class TestCompletionCacheDynamicGroupFallback:
+    def test_dynamic_group_never_cached(self):
+        call_count = 0
+
+        class DynamicGroup(Group):
+            def list_commands(self, ctx):
+                nonlocal call_count
+                call_count += 1
+                return super().list_commands(ctx)
+
+        cli = DynamicGroup("cli", commands=[Command("x")])
+        cache = CompletionCache()
+
+        _cached_words(cli, [], "", cache)
+        _cached_words(cli, [], "", cache)
+
+        assert cache.hits == 0
+        assert cache.misses == 2
+        assert call_count >= 2
+        assert len(cache._store) == 0
+
+    def test_static_group_is_cached(self):
+        cli = Group("cli", commands=[Command("x"), Command("y")])
+        cache = CompletionCache()
+        _cached_words(cli, [], "", cache)
+        _cached_words(cli, [], "", cache)
+        assert cache.hits == 1
+        assert len(cache._store) == 1
+
+
+class TestCompletionCacheChainGroup:
+    def test_chain_group_caches(self):
+        cli = Group(
+            "cli",
+            chain=True,
+            commands=[Command("set"), Command("start")],
+        )
+        cache = CompletionCache()
+        w1 = _cached_words(cli, [], "", cache)
+        w2 = _cached_words(cli, [], "", cache)
+        assert w1 == w2 == ["set", "start"]
+        assert cache.hits == 1 and cache.misses == 1
+
+    def test_chain_group_different_positions(self):
+        cli = Group(
+            "cli",
+            chain=True,
+            commands=[
+                Command("set", params=[Option(["-y"])]),
+                Command("start"),
+                Group("get", commands=[Command("full")]),
+            ],
+        )
+        cache = CompletionCache()
+        w1 = _cached_words(cli, [], "", cache)
+        w2 = _cached_words(cli, ["set", "start"], "", cache)
+        assert "set" in w1 and "start" in w1
+        assert "get" in w2 and "set" not in w2
+        assert cache.hits == 0 and cache.misses == 2
+
+
+class TestCompletionCacheNestedGroup:
+    def test_nested_group_caches_per_level(self):
+        cli = Group(
+            "cli",
+            commands=[
+                Group(
+                    "sub",
+                    params=[Option(["--verbose"])],
+                    commands=[Command("leaf", params=[Option(["-a"])])],
+                )
+            ],
+        )
+        cache = CompletionCache()
+        w_root = _cached_words(cli, [], "", cache)
+        w_sub = _cached_words(cli, ["sub"], "", cache)
+        w_leaf = _cached_words(cli, ["sub", "leaf"], "-", cache)
+        assert w_root == ["sub"]
+        assert w_sub == ["leaf"]
+        assert "-a" in w_leaf
+        assert cache.misses == 3
+
+        _cached_words(cli, [], "", cache)
+        _cached_words(cli, ["sub"], "", cache)
+        _cached_words(cli, ["sub", "leaf"], "-", cache)
+        assert cache.hits == 3
+
+
+class TestCompletionCacheManagement:
+    def test_clear(self):
+        cli = Group("cli", commands=[Command("x")])
+        cache = CompletionCache()
+        _cached_words(cli, [], "", cache)
+        assert len(cache._store) == 1
+        cache.clear()
+        assert len(cache._store) == 0
+        assert cache._ctx_args_id is None
+
+    def test_reset_stats(self):
+        cli = Group("cli", commands=[Command("x")])
+        cache = CompletionCache()
+        _cached_words(cli, [], "", cache)
+        _cached_words(cli, [], "", cache)
+        assert cache.hits == 1 and cache.misses == 1
+        cache.reset_stats()
+        assert cache.hits == 0 and cache.misses == 0
+        assert len(cache._store) == 1
+
+    def test_maxsize_evicts(self):
+        cli = Command("cli", params=[Option(["-a"], type=Choice(["x", "y"]))])
+        cache = CompletionCache(maxsize=1)
+        _cached_words(cli, ["-a"], "x", cache)
+        assert len(cache._store) == 1
+        _cached_words(cli, ["-a"], "y", cache)
+        assert len(cache._store) == 1
+
+    def test_no_cache_is_transparent(self):
+        cli = Group("cli", commands=[Command("x")])
+        comp = ShellComplete(cli, {}, cli.name, "_CLICK_COMPLETE")
+        words = [c.value for c in comp.get_completions([], "")]
+        assert words == ["x"]
