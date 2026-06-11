@@ -1896,6 +1896,50 @@ class Group(Command):
         """Returns a list of subcommand names in the order they should appear."""
         return sorted(self.commands)
 
+    def get_command_diagnostics(self, ctx: Context) -> dict[str, t.Any]:
+        """Return diagnostic information about command name resolution,
+        including normalization conflicts and final resolution order.
+
+        The result is cached on ``ctx.meta`` so that shell completion
+        can reuse it without recomputation.
+
+        .. versionadded:: 8.5
+        """
+        cache_key = f"click.diagnostics.{id(self)}"
+
+        if cache_key in ctx.meta:
+            return ctx.meta[cache_key]
+
+        normalize = ctx.token_normalize_func or (lambda x: x)
+        grouped: dict[str, list[dict[str, t.Any]]] = {}
+
+        for name in self.list_commands(ctx):
+            norm = normalize(name)
+            grouped.setdefault(norm, []).append({"name": name, "source": None})
+
+        normalized_commands: dict[str, dict[str, t.Any]] = {}
+        conflicts: list[str] = []
+
+        for norm, entries in grouped.items():
+            cmd = self.get_command(ctx, norm)
+            if cmd is not None:
+                resolved = norm
+            else:
+                resolved = entries[0]["name"]
+            normalized_commands[norm] = {
+                "names": entries,
+                "resolved_name": resolved,
+            }
+            if len(entries) > 1:
+                conflicts.append(norm)
+
+        result: dict[str, t.Any] = {
+            "normalized_commands": normalized_commands,
+            "conflicts": conflicts,
+        }
+        ctx.meta[cache_key] = result
+        return result
+
     def collect_usage_pieces(self, ctx: Context) -> list[str]:
         rv = super().collect_usage_pieces(ctx)
         rv.append(self.subcommand_metavar)
@@ -2046,16 +2090,33 @@ class Group(Command):
         at the names of options, subcommands, and chained
         multi-commands.
 
+        Uses :meth:`get_command_diagnostics` to filter out names that
+        are shadowed by normalization conflicts, so completion results
+        are deduplicated without recomputing the resolution map.
+
         :param ctx: Invocation context for this command.
         :param incomplete: Value being completed. May be empty.
 
         .. versionadded:: 8.0
+
+        .. versionchanged:: 8.5
+            Completion results are filtered using cached diagnostics
+            to remove shadowed command names.
         """
         from click.shell_completion import CompletionItem
+
+        diagnostics = self.get_command_diagnostics(ctx)
+        shadowed: set[str] = set()
+        for norm in diagnostics["conflicts"]:
+            entry = diagnostics["normalized_commands"][norm]
+            for name_info in entry["names"]:
+                if name_info["name"] != entry["resolved_name"]:
+                    shadowed.add(name_info["name"])
 
         results = [
             CompletionItem(name, help=command.get_short_help_str())
             for name, command in _complete_visible_commands(ctx, incomplete)
+            if name not in shadowed
         ]
         results.extend(super().shell_complete(ctx, incomplete))
         return results
@@ -2124,6 +2185,49 @@ class CommandCollection(Group):
             rv.update(source.list_commands(ctx))
 
         return sorted(rv)
+
+    def get_command_diagnostics(self, ctx: Context) -> dict[str, t.Any]:
+        cache_key = f"click.diagnostics.{id(self)}"
+
+        if cache_key in ctx.meta:
+            return ctx.meta[cache_key]
+
+        normalize = ctx.token_normalize_func or (lambda x: x)
+        grouped: dict[str, list[dict[str, t.Any]]] = {}
+
+        for name in sorted(self.commands):
+            norm = normalize(name)
+            grouped.setdefault(norm, []).append({"name": name, "source": None})
+
+        for source in self.sources:
+            for name in source.list_commands(ctx):
+                norm = normalize(name)
+                grouped.setdefault(norm, []).append(
+                    {"name": name, "source": source.name}
+                )
+
+        normalized_commands: dict[str, dict[str, t.Any]] = {}
+        conflicts: list[str] = []
+
+        for norm, entries in grouped.items():
+            cmd = self.get_command(ctx, norm)
+            if cmd is not None:
+                resolved = norm
+            else:
+                resolved = entries[0]["name"]
+            normalized_commands[norm] = {
+                "names": entries,
+                "resolved_name": resolved,
+            }
+            if len(entries) > 1:
+                conflicts.append(norm)
+
+        result: dict[str, t.Any] = {
+            "normalized_commands": normalized_commands,
+            "conflicts": conflicts,
+        }
+        ctx.meta[cache_key] = result
+        return result
 
 
 def _check_iter(value: cabc.Iterable[V]) -> cabc.Iterator[V]:
