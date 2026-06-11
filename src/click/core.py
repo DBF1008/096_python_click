@@ -66,9 +66,11 @@ def _complete_visible_commands(
     :param incomplete: Value being completed. May be empty.
     """
     multi = t.cast(Group, ctx.command)
+    norm = ctx.token_normalize_func or (lambda x: x)
+    norm_incomplete = norm(incomplete)
 
     for name in multi.list_commands(ctx):
-        if name.startswith(incomplete):
+        if norm(name).startswith(norm_incomplete):
             command = multi.get_command(ctx, name)
 
             if command is not None and not command.hidden:
@@ -1405,10 +1407,12 @@ class Command:
             ctx = ctx.parent
 
             if isinstance(ctx.command, Group) and ctx.command.chain:
+                norm = ctx.token_normalize_func or (lambda x: x)
+                used = {norm(a) for a in ctx._protected_args}
                 results.extend(
                     CompletionItem(name, help=command.get_short_help_str())
                     for name, command in _complete_visible_commands(ctx, incomplete)
-                    if name not in ctx._protected_args
+                    if norm(name) not in used
                 )
 
         return results
@@ -2058,6 +2062,18 @@ class Group(Command):
             for name, command in _complete_visible_commands(ctx, incomplete)
         ]
         results.extend(super().shell_complete(ctx, incomplete))
+
+        norm = ctx.token_normalize_func
+        if norm is not None:
+            seen: set[str] = set()
+            deduped: list[CompletionItem] = []
+            for item in results:
+                key = norm(item.value)
+                if key not in seen:
+                    seen.add(key)
+                    deduped.append(item)
+            return deduped
+
         return results
 
 
@@ -2122,6 +2138,17 @@ class CommandCollection(Group):
 
         for source in self.sources:
             rv.update(source.list_commands(ctx))
+
+        norm = ctx.token_normalize_func
+        if norm is not None:
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for name in sorted(rv):
+                key = norm(name)
+                if key not in seen:
+                    seen.add(key)
+                    deduped.append(name)
+            return deduped
 
         return sorted(rv)
 

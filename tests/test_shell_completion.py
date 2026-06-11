@@ -1,5 +1,6 @@
 import io
 import textwrap
+import typing as t
 import warnings
 from collections.abc import Mapping
 
@@ -8,6 +9,7 @@ import pytest
 import click.shell_completion
 from click.core import Argument
 from click.core import Command
+from click.core import CommandCollection
 from click.core import Group
 from click.core import Option
 from click.shell_completion import add_completion_class
@@ -585,3 +587,112 @@ def test_fish_format_completion_escapes_help():
     # The newline is escaped to the literal characters backslash-n and the tab
     # becomes a space, so each completion stays on one line for fish.
     assert fc.format_completion(item) == "plain,--at\tfirst\\nsecond third"
+
+
+_NORM_SETTINGS: dict[str, t.Any] = dict(token_normalize_func=lambda x: x.lower())
+
+
+def test_chained_normalize_filters_executed():
+    """Chain + normalization: executed commands (in any case) are excluded."""
+    cli = Group(
+        "cli",
+        chain=True,
+        context_settings=_NORM_SETTINGS,
+        commands=[
+            Command("set", params=[Option(["-y"])]),
+            Command("start"),
+            Command("get"),
+        ],
+    )
+    assert _get_words(cli, [], "") == ["get", "set", "start"]
+    assert _get_words(cli, [], "S") == ["set", "start"]
+    assert _get_words(cli, ["SET", "start"], "") == ["get"]
+    assert _get_words(cli, ["GET", "SET"], "s") == ["start"]
+    assert _get_words(cli, ["GET", "SET"], "S") == ["start"]
+
+
+def test_chained_collection_normalize_no_duplicates():
+    """CommandCollection + chain + normalization: no duplicates across sources."""
+    grp1 = Group("grp1", commands=[Command("alpha"), Command("beta")])
+    grp2 = Group("grp2", commands=[Command("Beta"), Command("gamma")])
+
+    cli = CommandCollection(
+        "cli",
+        chain=True,
+        sources=[grp1, grp2],
+        context_settings=_NORM_SETTINGS,
+    )
+    words = _get_words(cli, [], "")
+    assert words.count("alpha") == 1
+    assert sum(1 for w in words if w.lower() == "beta") == 1
+    assert words.count("gamma") == 1
+
+    words_after = _get_words(cli, ["ALPHA"], "")
+    assert all(w.lower() != "alpha" for w in words_after)
+
+
+def test_hidden_with_normalize():
+    """Hidden commands stay hidden even when normalization is active."""
+    cli = Group(
+        "cli",
+        context_settings=_NORM_SETTINGS,
+        commands=[
+            Command("visible"),
+            Command("hidden", hidden=True),
+        ],
+    )
+    assert _get_words(cli, [], "") == ["visible"]
+    assert _get_words(cli, [], "H") == []
+    assert _get_words(cli, [], "h") == []
+
+
+def test_collection_alias_normalize_dedup():
+    """CommandCollection with overlapping names across sources deduplicates."""
+    cmd = Command("deploy")
+    grp1 = Group("ops", commands={"deploy": cmd})
+    grp2 = Group("shortcuts", commands={"Deploy": cmd})
+
+    cli = CommandCollection(
+        "cli",
+        sources=[grp1, grp2],
+        context_settings=_NORM_SETTINGS,
+    )
+    words = _get_words(cli, [], "")
+    assert sum(1 for w in words if w.lower() == "deploy") == 1
+
+
+def test_chained_normalize_with_options():
+    """Chain + normalization: subcommand options still complete correctly."""
+    cli = Group(
+        "cli",
+        chain=True,
+        context_settings=_NORM_SETTINGS,
+        commands=[
+            Command("build", params=[Option(["--verbose"])]),
+            Command("test"),
+            Command("deploy"),
+        ],
+    )
+    assert _get_words(cli, ["BUILD", "--verbose", "yes"], "") == ["deploy", "test"]
+    assert _get_words(cli, ["BUILD"], "--") == ["--verbose", "--help"]
+
+
+def test_chained_collection_normalize_complete_stability():
+    """Full chain + CommandCollection + normalization stability across completions."""
+    src = Group("src", commands=[Command("compile"), Command("lint")])
+    cli = CommandCollection(
+        "cli",
+        chain=True,
+        sources=[src],
+        commands={"compile": Command("compile"), "deploy": Command("deploy")},
+        context_settings=_NORM_SETTINGS,
+    )
+    words = _get_words(cli, [], "")
+    assert sum(1 for w in words if w.lower() == "compile") == 1
+    assert "deploy" in words
+    assert "lint" in words
+
+    words2 = _get_words(cli, ["COMPILE"], "")
+    assert all(w.lower() != "compile" for w in words2)
+    assert "deploy" in words2
+    assert "lint" in words2
