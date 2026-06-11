@@ -561,3 +561,217 @@ def test_unset_in_default_map(runner):
     result = runner.invoke(cli, [])
     assert result.exit_code == 0
     assert result.output.strip() == "port=8000"
+
+
+def test_invoke_records_default_source(runner):
+    """``ctx.invoke()`` must record DEFAULT source for parameters that
+    use their default value in the sub-command context.
+    """
+    sources = {}
+
+    @click.command()
+    @click.option("--name", default="world")
+    @click.pass_context
+    def sub(ctx, name):
+        sources["name"] = ctx.get_parameter_source("name")
+
+    @click.command()
+    @click.pass_context
+    def cli(ctx):
+        ctx.invoke(sub)
+
+    result = runner.invoke(cli, [])
+    assert result.exit_code == 0
+    assert sources["name"] == ParameterSource.DEFAULT
+
+
+def test_invoke_records_commandline_source_for_kwargs(runner):
+    """``ctx.invoke()`` must record COMMANDLINE source for parameters
+    explicitly passed via kwargs.
+    """
+    sources = {}
+
+    @click.command()
+    @click.option("--name", default="world")
+    @click.pass_context
+    def sub(ctx, name):
+        sources["name"] = ctx.get_parameter_source("name")
+
+    @click.command()
+    @click.pass_context
+    def cli(ctx):
+        ctx.invoke(sub, name="explicit")
+
+    result = runner.invoke(cli, [])
+    assert result.exit_code == 0
+    assert sources["name"] == ParameterSource.COMMANDLINE
+
+
+def test_nested_group_same_name_independent_sources(runner):
+    """Parent and child commands with the same parameter name must each
+    track their own source independently.
+    """
+    sources = {}
+
+    @click.group()
+    @click.option("--verbose", is_flag=True)
+    @click.pass_context
+    def cli(ctx, verbose):
+        sources["parent"] = ctx.get_parameter_source("verbose")
+
+    @cli.command()
+    @click.option("--verbose", is_flag=True)
+    @click.pass_context
+    def sub(ctx, verbose):
+        sources["child"] = ctx.get_parameter_source("verbose")
+
+    result = runner.invoke(cli, ["--verbose", "sub"])
+    assert result.exit_code == 0
+    assert sources["parent"] == ParameterSource.COMMANDLINE
+    assert sources["child"] == ParameterSource.DEFAULT
+
+    sources.clear()
+    result = runner.invoke(cli, ["sub", "--verbose"])
+    assert result.exit_code == 0
+    assert sources["parent"] == ParameterSource.DEFAULT
+    assert sources["child"] == ParameterSource.COMMANDLINE
+
+
+def test_forward_records_commandline_source(runner):
+    """``ctx.forward()`` passes parent params to the sub-command; those
+    forwarded values must be recorded as COMMANDLINE.
+    """
+    sources = {}
+
+    @click.command()
+    @click.option("--name", default="world")
+    @click.pass_context
+    def sub(ctx, name):
+        sources["name"] = ctx.get_parameter_source("name")
+
+    @click.command()
+    @click.option("--name", default="world")
+    @click.pass_context
+    def cli(ctx, name):
+        ctx.forward(sub)
+
+    result = runner.invoke(cli, ["--name", "hello"])
+    assert result.exit_code == 0
+    assert sources["name"] == ParameterSource.COMMANDLINE
+
+
+def test_feature_switch_source_in_nested_context(runner):
+    """Feature-switch groups (multiple options sharing a name) must
+    preserve correct source when used inside a nested group context.
+    """
+    sources = {}
+
+    @click.group()
+    @click.option("--format", "fmt", default="text")
+    @click.pass_context
+    def cli(ctx, fmt):
+        sources["parent_fmt"] = ctx.get_parameter_source("fmt")
+
+    @cli.command()
+    @click.option("--upper/--no-upper", "transform")
+    @click.pass_context
+    def sub(ctx, transform):
+        sources["child_transform"] = ctx.get_parameter_source("transform")
+
+    result = runner.invoke(cli, ["--format", "json", "sub", "--upper"])
+    assert result.exit_code == 0
+    assert sources["parent_fmt"] == ParameterSource.COMMANDLINE
+    assert sources["child_transform"] == ParameterSource.COMMANDLINE
+
+    sources.clear()
+    result = runner.invoke(cli, ["sub"])
+    assert result.exit_code == 0
+    assert sources["parent_fmt"] == ParameterSource.DEFAULT
+    assert sources["child_transform"] == ParameterSource.DEFAULT
+
+
+def test_unset_to_none_records_default_source(runner):
+    """When an UNSET value is converted to None in parse_args, the
+    source must be recorded as DEFAULT if no source was set.
+    """
+    sources = {}
+
+    @click.command()
+    @click.option("--name")
+    @click.pass_context
+    def cli(ctx, name):
+        sources["name"] = ctx.get_parameter_source("name")
+
+    result = runner.invoke(cli, [])
+    assert result.exit_code == 0
+    assert sources["name"] is not None
+    assert sources["name"] == ParameterSource.DEFAULT
+
+
+def test_priority_chain_in_nested_context(runner, monkeypatch):
+    """The priority chain default < default_map < envvar < commandline
+    must be preserved within nested contexts.
+    """
+    sources = {}
+
+    @click.group()
+    @click.option("--port", default=8000, envvar="APP_PORT")
+    @click.pass_context
+    def cli(ctx, port):
+        sources["parent"] = ctx.get_parameter_source("port")
+
+    @cli.command()
+    @click.option("--port", default=9000, envvar="SUB_PORT")
+    @click.pass_context
+    def sub(ctx, port):
+        sources["child"] = ctx.get_parameter_source("port")
+
+    result = runner.invoke(cli, ["sub"])
+    assert sources["parent"] == ParameterSource.DEFAULT
+    assert sources["child"] == ParameterSource.DEFAULT
+
+    sources.clear()
+    monkeypatch.setenv("APP_PORT", "3000")
+    result = runner.invoke(cli, ["sub"])
+    assert sources["parent"] == ParameterSource.ENVIRONMENT
+    assert sources["child"] == ParameterSource.DEFAULT
+
+    sources.clear()
+    monkeypatch.setenv("SUB_PORT", "4000")
+    result = runner.invoke(cli, ["sub"])
+    assert sources["parent"] == ParameterSource.ENVIRONMENT
+    assert sources["child"] == ParameterSource.ENVIRONMENT
+
+    sources.clear()
+    result = runner.invoke(cli, ["--port", "5000", "sub", "--port", "6000"])
+    assert sources["parent"] == ParameterSource.COMMANDLINE
+    assert sources["child"] == ParameterSource.COMMANDLINE
+
+    sources.clear()
+    result = runner.invoke(cli, ["--port", "5000", "sub"])
+    assert sources["parent"] == ParameterSource.COMMANDLINE
+    assert sources["child"] == ParameterSource.ENVIRONMENT
+
+
+def test_invoke_multiple_times_same_name_independent(runner):
+    """Multiple ``ctx.invoke()`` calls with the same sub-command must
+    each get their own independent source tracking.
+    """
+    collected = []
+
+    @click.command()
+    @click.option("--val", default=0)
+    @click.pass_context
+    def sub(ctx, val):
+        collected.append(ctx.get_parameter_source("val"))
+
+    @click.command()
+    @click.pass_context
+    def cli(ctx):
+        ctx.invoke(sub, val=42)
+        ctx.invoke(sub)
+
+    result = runner.invoke(cli, [])
+    assert result.exit_code == 0
+    assert collected[0] == ParameterSource.COMMANDLINE
+    assert collected[1] == ParameterSource.DEFAULT

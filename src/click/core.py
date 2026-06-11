@@ -895,6 +895,13 @@ class Context:
                     if default_value is UNSET:
                         default_value = None
                     kwargs[param.name] = param.type_cast_value(ctx, default_value)
+                    ctx.set_parameter_source(
+                        param.name, ParameterSource.DEFAULT
+                    )
+                elif param.name in kwargs:
+                    ctx.set_parameter_source(
+                        param.name, ParameterSource.COMMANDLINE
+                    )
 
             # Track all kwargs as params, so that forward() will pass
             # them on in subsequent calls.
@@ -1336,6 +1343,8 @@ class Command:
         for name, value in ctx.params.items():
             if value is UNSET:
                 ctx.params[name] = None
+                if ctx.get_parameter_source(name) is None:
+                    ctx.set_parameter_source(name, ParameterSource.DEFAULT)
 
         if args and not ctx.allow_extra_args and not ctx.resilient_parsing:
             ctx.fail(
