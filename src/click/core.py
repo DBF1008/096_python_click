@@ -66,9 +66,15 @@ def _complete_visible_commands(
     :param incomplete: Value being completed. May be empty.
     """
     multi = t.cast(Group, ctx.command)
+    normalize = ctx.token_normalize_func
 
     for name in multi.list_commands(ctx):
-        if name.startswith(incomplete):
+        if normalize is not None:
+            match = normalize(name).startswith(normalize(incomplete))
+        else:
+            match = name.startswith(incomplete)
+
+        if match:
             command = multi.get_command(ctx, name)
 
             if command is not None and not command.hidden:
@@ -1405,11 +1411,20 @@ class Command:
             ctx = ctx.parent
 
             if isinstance(ctx.command, Group) and ctx.command.chain:
-                results.extend(
-                    CompletionItem(name, help=command.get_short_help_str())
-                    for name, command in _complete_visible_commands(ctx, incomplete)
-                    if name not in ctx._protected_args
-                )
+                normalize = ctx.token_normalize_func
+
+                if normalize is not None:
+                    protected = {normalize(a) for a in ctx._protected_args}
+                else:
+                    protected = set(ctx._protected_args)
+
+                for name, command in _complete_visible_commands(ctx, incomplete):
+                    check_name = normalize(name) if normalize is not None else name
+
+                    if check_name not in protected:
+                        results.append(
+                            CompletionItem(name, help=command.get_short_help_str())
+                        )
 
         return results
 

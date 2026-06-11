@@ -8,6 +8,7 @@ import pytest
 import click.shell_completion
 from click.core import Argument
 from click.core import Command
+from click.core import CommandCollection
 from click.core import Group
 from click.core import Option
 from click.shell_completion import add_completion_class
@@ -585,3 +586,132 @@ def test_fish_format_completion_escapes_help():
     # The newline is escaped to the literal characters backslash-n and the tab
     # becomes a space, so each completion stays on one line for fish.
     assert fc.format_completion(item) == "plain,--at\tfirst\\nsecond third"
+
+
+def test_chained_with_normalize():
+    """Chain mode with token_normalize_func should filter already-used commands
+    regardless of case.
+    """
+    cli = Group(
+        "cli",
+        chain=True,
+        commands=[
+            Command("set"),
+            Command("start"),
+            Command("stop"),
+        ],
+        context_settings={"token_normalize_func": lambda x: x.lower()},
+    )
+    # No commands typed yet, all should be offered
+    assert _get_words(cli, [], "") == ["set", "start", "stop"]
+    # Typed "SET" (uppercase), should filter out "set" (normalized match)
+    assert _get_words(cli, ["SET"], "") == ["start", "stop"]
+    # Typed "set" and "START", both should be filtered
+    assert _get_words(cli, ["set", "START"], "") == ["stop"]
+    # Partial match with normalization: "SE" should match "set"
+    assert _get_words(cli, [], "SE") == ["set"]
+    assert _get_words(cli, [], "st") == ["start", "stop"]
+
+
+def test_chained_command_collection_with_normalize():
+    """CommandCollection with chain mode and normalization should filter
+    correctly and not produce duplicates.
+    """
+    source1 = Group("source1", commands=[Command("alpha"), Command("beta")])
+    source2 = Group("source2", commands=[Command("gamma"), Command("delta")])
+
+    cli = CommandCollection(
+        "cli",
+        sources=[source1, source2],
+        chain=True,
+        context_settings={"token_normalize_func": lambda x: x.lower()},
+    )
+    # All commands should be offered
+    assert _get_words(cli, [], "") == ["alpha", "beta", "delta", "gamma"]
+    # Typed "ALPHA", should filter it out
+    assert _get_words(cli, ["ALPHA"], "") == ["beta", "delta", "gamma"]
+    # Multiple typed commands should all be filtered
+    assert _get_words(cli, ["alpha", "BETA"], "") == ["delta", "gamma"]
+
+
+def test_chained_hidden_commands():
+    """Hidden commands should never appear in completions, even in chain mode."""
+    cli = Group(
+        "cli",
+        chain=True,
+        commands=[
+            Command("visible"),
+            Command("secret", hidden=True),
+            Command("public"),
+        ],
+    )
+    # Hidden command should not appear
+    assert _get_words(cli, [], "") == ["public", "visible"]
+    assert "secret" not in _get_words(cli, [], "")
+    assert "secret" not in _get_words(cli, [], "s")
+    # After typing visible, still no secret
+    assert _get_words(cli, ["visible"], "") == ["public"]
+
+
+def test_chained_with_aliases():
+    """Commands with aliases (same command object, multiple names) should be
+    handled correctly in chain mode completions.
+    """
+    # Create a command that will be registered under multiple names
+    install_cmd = Command("install", help="Install packages")
+    cli = Group(
+        "cli",
+        chain=True,
+        commands={
+            "install": install_cmd,
+            "i": install_cmd,  # alias
+            "remove": Command("remove"),
+        },
+    )
+    # Both "install" and "i" should be offered (they're different names for same command)
+    completions = _get_words(cli, [], "")
+    assert "install" in completions
+    assert "i" in completions
+    assert "remove" in completions
+
+    # In chain mode, after typing "install", the canonical name should be filtered
+    completions_after_install = _get_words(cli, ["install"], "")
+    assert "install" not in completions_after_install
+    # "i" should still be offered (it's a different name, even for same command)
+    # This is debatable but consistent with name-based filtering
+    assert "remove" in completions_after_install
+
+    # With normalization, aliases should also be filtered correctly
+    cli_norm = Group(
+        "cli",
+        chain=True,
+        commands={
+            "install": install_cmd,
+            "i": install_cmd,
+            "remove": Command("remove"),
+        },
+        context_settings={"token_normalize_func": lambda x: x.lower()},
+    )
+    # After typing "INSTALL" (uppercase), "install" should be filtered (normalized)
+    completions_after_INSTALL = _get_words(cli_norm, ["INSTALL"], "")
+    assert "install" not in completions_after_INSTALL
+    assert "remove" in completions_after_INSTALL
+
+
+def test_normalize_prefix_match():
+    """Normalization should allow prefix matching regardless of case."""
+    cli = Group(
+        "cli",
+        commands=[
+            Command("foobar"),
+            Command("foobaz"),
+            Command("other"),
+        ],
+        context_settings={"token_normalize_func": lambda x: x.lower()},
+    )
+    # Typing uppercase prefix should match lowercase commands
+    assert _get_words(cli, [], "FOO") == ["foobar", "foobaz"]
+    assert _get_words(cli, [], "foo") == ["foobar", "foobaz"]
+    # Mixed case should also work
+    assert _get_words(cli, [], "Foo") == ["foobar", "foobaz"]
+
