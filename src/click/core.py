@@ -62,17 +62,25 @@ def _complete_visible_commands(
     """List all the subcommands of a group that start with the
     incomplete value and aren't hidden.
 
+    Uses :meth:`Group.diagnose_commands` internally so that shell
+    completion shares the same command-resolution data as the
+    diagnostic API.  When multiple entries share the same name (e.g.
+    from different :class:`CommandCollection` sources), only the first
+    (highest-priority) entry is yielded.
+
     :param ctx: Invocation context for the group.
     :param incomplete: Value being completed. May be empty.
     """
     multi = t.cast(Group, ctx.command)
+    diagnostic = multi.diagnose_commands(ctx)
+    seen: set[str] = set()
 
-    for name in multi.list_commands(ctx):
-        if name.startswith(incomplete):
-            command = multi.get_command(ctx, name)
-
-            if command is not None and not command.hidden:
-                yield name, command
+    for entry in diagnostic.entries:
+        if entry.name in seen:
+            continue
+        if entry.name.startswith(incomplete) and not entry.hidden:
+            seen.add(entry.name)
+            yield entry.name, entry.command
 
 
 def _check_nested_chain(
@@ -93,6 +101,145 @@ def _check_nested_chain(
         )
 
     raise RuntimeError(message)
+
+
+class CommandEntry:
+    """Describes one registered command's position in a group's namespace.
+
+    Produced by :meth:`Group.diagnose_commands`.
+
+    :param name: The original registered name of the command.
+    :param normalized: The name after applying ``token_normalize_func``
+        (same as ``name`` if no normalization is configured).
+    :param command: The resolved :class:`Command` object.
+    :param source: For :class:`CommandCollection`, a label identifying
+        which source group this command came from (e.g. ``"own"`` or
+        ``"Group('network')"``).  ``None`` for a plain :class:`Group`.
+    :param hidden: Whether the command is marked as hidden.
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("name", "normalized", "command", "source", "hidden")
+
+    name: str
+    normalized: str
+    command: Command
+    source: str | None
+    hidden: bool
+
+    def __init__(
+        self,
+        name: str,
+        normalized: str,
+        command: Command,
+        source: str | None = None,
+        hidden: bool = False,
+    ) -> None:
+        self.name = name
+        self.normalized = normalized
+        self.command = command
+        self.source = source
+        self.hidden = hidden
+
+    def __repr__(self) -> str:
+        src = f", source={self.source!r}" if self.source is not None else ""
+        return f"<CommandEntry {self.name!r}{src}>"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, CommandEntry):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.normalized == other.normalized
+            and self.command is other.command
+            and self.source == other.source
+        )
+
+
+class CommandConflict:
+    """Multiple commands that collide after normalization or across
+    :class:`CommandCollection` sources.
+
+    Produced by :meth:`Group.diagnose_commands`.
+
+    :param normalized: The normalized name that all entries share.
+    :param entries: All :class:`CommandEntry` objects that map to this
+        normalized name.
+    :param winner: The :class:`CommandEntry` that would be resolved
+        (the first entry in priority order).
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("normalized", "entries", "winner")
+
+    normalized: str
+    entries: list[CommandEntry]
+    winner: CommandEntry
+
+    def __init__(
+        self,
+        normalized: str,
+        entries: list[CommandEntry],
+        winner: CommandEntry,
+    ) -> None:
+        self.normalized = normalized
+        self.entries = entries
+        self.winner = winner
+
+    def __repr__(self) -> str:
+        names = ", ".join(e.name for e in self.entries)
+        return (
+            f"<CommandConflict normalized={self.normalized!r}"
+            f" entries=[{names}] winner={self.winner.name!r}>"
+        )
+
+
+class GroupDiagnostic:
+    """Structured diagnostic report for a :class:`Group`, listing every
+    command entry, normalization/source conflicts, and the resolution
+    order.
+
+    Produced by :meth:`Group.diagnose_commands`.
+
+    :param group_name: The name of the group being diagnosed.
+    :param entries: All :class:`CommandEntry` objects found, including
+        those from :class:`CommandCollection` sources.
+    :param conflicts: Mapping of normalized name to
+        :class:`CommandConflict` for every name that has more than one
+        entry.
+    :param resolution_order: Command names in the order they would be
+        resolved (winner first for each normalized key).
+
+    .. versionadded:: 8.5
+    """
+
+    __slots__ = ("group_name", "entries", "conflicts", "resolution_order")
+
+    group_name: str | None
+    entries: list[CommandEntry]
+    conflicts: dict[str, CommandConflict]
+    resolution_order: list[str]
+
+    def __init__(
+        self,
+        group_name: str | None,
+        entries: list[CommandEntry],
+        conflicts: dict[str, CommandConflict],
+        resolution_order: list[str],
+    ) -> None:
+        self.group_name = group_name
+        self.entries = entries
+        self.conflicts = conflicts
+        self.resolution_order = resolution_order
+
+    def __repr__(self) -> str:
+        return (
+            f"<GroupDiagnostic {self.group_name!r}"
+            f" entries={len(self.entries)}"
+            f" conflicts={len(self.conflicts)}>"
+        )
 
 
 def _format_deprecated_label(deprecated: bool | str) -> str:
@@ -1730,6 +1877,70 @@ class Group(Command):
         info_dict.update(commands=commands, chain=self.chain)
         return info_dict
 
+    def diagnose_commands(self, ctx: Context) -> GroupDiagnostic:
+        """Compute a diagnostic report for this group: list every
+        registered command, detect normalization conflicts, and show the
+        final resolution order.
+
+        The report can be used for debugging command-name collisions
+        caused by ``token_normalize_func`` or by
+        :class:`CommandCollection` source overlap.  Shell completion
+        reuses the same data internally so it stays consistent with the
+        diagnostic view.
+
+        Subclasses that implement their own alias resolution (e.g. an
+        ``AliasedGroup``) can override this method to include alias
+        entries in the report.
+
+        :param ctx: The invocation context.  ``ctx.token_normalize_func``
+            is used to compute normalized names.
+
+        .. versionadded:: 8.5
+        """
+        normalize = ctx.token_normalize_func
+        entries: list[CommandEntry] = []
+        normalized_map: dict[str, list[CommandEntry]] = {}
+
+        for name in self.list_commands(ctx):
+            cmd = self.get_command(ctx, name)
+            if cmd is None:
+                continue
+            norm = normalize(name) if normalize is not None else name
+            entry = CommandEntry(
+                name=name,
+                normalized=norm,
+                command=cmd,
+                source=None,
+                hidden=cmd.hidden,
+            )
+            entries.append(entry)
+            normalized_map.setdefault(norm, []).append(entry)
+
+        conflicts: dict[str, CommandConflict] = {}
+        for norm, group_entries in normalized_map.items():
+            if len(group_entries) > 1:
+                conflicts[norm] = CommandConflict(
+                    normalized=norm,
+                    entries=group_entries,
+                    winner=group_entries[0],
+                )
+
+        # Resolution order: for each normalized key, the winner comes
+        # first, then the rest.  Keys are in sorted order for stability.
+        resolution_order: list[str] = []
+        for norm in sorted(normalized_map):
+            group_entries = normalized_map[norm]
+            resolution_order.append(group_entries[0].name)
+            for entry in group_entries[1:]:
+                resolution_order.append(entry.name)
+
+        return GroupDiagnostic(
+            group_name=self.name,
+            entries=entries,
+            conflicts=conflicts,
+            resolution_order=resolution_order,
+        )
+
     def add_command(self, cmd: Command, name: str | None = None) -> None:
         """Registers another :class:`Command` with this group.  If the name
         is not provided, the name of the command is used.
@@ -2124,6 +2335,71 @@ class CommandCollection(Group):
             rv.update(source.list_commands(ctx))
 
         return sorted(rv)
+
+    def diagnose_commands(self, ctx: Context) -> GroupDiagnostic:
+        """Compute a diagnostic report that includes commands from every
+        source group, tracking which source each command came from.
+
+        A command name that exists in multiple sources is reported as a
+        conflict.  Resolution priority matches :meth:`get_command`:
+        own commands first, then sources in registration order.
+
+        .. versionadded:: 8.5
+        """
+        normalize = ctx.token_normalize_func
+        entries: list[CommandEntry] = []
+        # Maps normalized name → list of entries.
+        normalized_map: dict[str, list[CommandEntry]] = {}
+
+        def _add_from_source(
+            group: Group, source_label: str | None
+        ) -> None:
+            # Iterate the group's own commands dict directly to avoid
+            # calling list_commands/get_command, which on a
+            # CommandCollection would pull in commands from sources.
+            for name, cmd in group.commands.items():
+                norm = normalize(name) if normalize is not None else name
+                entry = CommandEntry(
+                    name=name,
+                    normalized=norm,
+                    command=cmd,
+                    source=source_label,
+                    hidden=cmd.hidden,
+                )
+                entries.append(entry)
+                normalized_map.setdefault(norm, []).append(entry)
+
+        # Own commands have the highest priority.
+        _add_from_source(self, None)
+
+        # Sources in registration order.
+        for source in self.sources:
+            _add_from_source(source, repr(source))
+
+        # Build conflicts: normalized names with >1 entry.
+        conflicts: dict[str, CommandConflict] = {}
+        for norm, group_entries in normalized_map.items():
+            if len(group_entries) > 1:
+                conflicts[norm] = CommandConflict(
+                    normalized=norm,
+                    entries=group_entries,
+                    winner=group_entries[0],
+                )
+
+        # Resolution order: winner first for each normalized key, sorted.
+        resolution_order: list[str] = []
+        for norm in sorted(normalized_map):
+            group_entries = normalized_map[norm]
+            resolution_order.append(group_entries[0].name)
+            for entry in group_entries[1:]:
+                resolution_order.append(entry.name)
+
+        return GroupDiagnostic(
+            group_name=self.name,
+            entries=entries,
+            conflicts=conflicts,
+            resolution_order=resolution_order,
+        )
 
 
 def _check_iter(value: cabc.Iterable[V]) -> cabc.Iterator[V]:

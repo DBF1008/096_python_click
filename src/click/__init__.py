@@ -10,8 +10,11 @@ from __future__ import annotations
 from .core import Argument as Argument
 from .core import Command as Command
 from .core import CommandCollection as CommandCollection
+from .core import CommandConflict as CommandConflict
+from .core import CommandEntry as CommandEntry
 from .core import Context as Context
 from .core import Group as Group
+from .core import GroupDiagnostic as GroupDiagnostic
 from .core import Option as Option
 from .core import Parameter as Parameter
 from .core import ParameterSource as ParameterSource
