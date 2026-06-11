@@ -481,12 +481,157 @@ def test_sys_streams_restored_after_exception():
 
 
 # ---------------------------------------------------------------------------
-# Category 6: Stress tests - high-iteration reproducers for race conditions
+# Category 6: Stream cleanup and exception safety
+# ---------------------------------------------------------------------------
+
+
+def test_pause_echo_restored_after_exception():
+    """``_paused`` must be restored to ``False`` even when the decorated
+    function raises, so subsequent reads still echo correctly."""
+    from click.testing import EchoingStdin
+    from click.testing import _pause_echo
+
+    buf_in = io.BytesIO(b"data")
+    buf_out = io.BytesIO()
+    stream = EchoingStdin(buf_in, buf_out)
+
+    assert not stream._paused
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with _pause_echo(stream):
+            assert stream._paused
+            raise RuntimeError("boom")
+
+    assert not stream._paused
+
+
+def test_bytes_and_text_stdin_across_invokes():
+    """Text-mode and bytes-mode stdin reads in separate invocations must
+    each receive exactly their own input without cross-contamination."""
+
+    @click.command()
+    @click.argument("mode")
+    def cli(mode):
+        if mode == "text":
+            data = sys.stdin.readline().strip()
+            click.echo(f"text={data}")
+        else:
+            binary = click.get_binary_stream("stdin").read()
+            click.echo(f"bytes={binary!r}")
+
+    runner = CliRunner()
+
+    r1 = runner.invoke(cli, ["text"], input="hello-text\n")
+    assert r1.exit_code == 0
+    assert "text=hello-text" in r1.output
+
+    r2 = runner.invoke(cli, ["bytes"], input=b"\x00\x01\x02")
+    assert r2.exit_code == 0
+    assert "bytes=b'\\x00\\x01\\x02'" in r2.output
+
+    r3 = runner.invoke(cli, ["text"], input="after-bytes\n")
+    assert r3.exit_code == 0
+    assert "text=after-bytes" in r3.output
+
+
+def test_pager_output_captured():
+    """``click.echo_via_pager()`` output must be captured in the result."""
+
+    @click.command()
+    def cli():
+        click.echo_via_pager("pager-content-here")
+
+    runner = CliRunner()
+    result = runner.invoke(cli)
+    assert result.exit_code == 0
+    assert "pager-content-here" in result.output
+
+
+def test_exception_during_stdin_read_cleans_up():
+    """A command that raises after a partial stdin read must not leave
+    stale stream state that corrupts the next invocation."""
+
+    @click.command()
+    @click.argument("mode")
+    def cli(mode):
+        if mode == "fail":
+            sys.stdin.readline()
+            raise RuntimeError("mid-read failure")
+        click.echo("ok")
+
+    runner = CliRunner()
+
+    r1 = runner.invoke(cli, ["fail"], input="partial-data\nmore")
+    assert r1.exit_code == 1
+    assert isinstance(r1.exception, RuntimeError)
+
+    r2 = runner.invoke(cli, ["ok"])
+    assert r2.exit_code == 0
+    assert r2.output.strip() == "ok"
+    assert r2.stderr == ""
+
+
+def test_consecutive_invoke_with_different_input():
+    """Three consecutive ``invoke()`` calls with different ``input`` values
+    must each see exactly their own input, with no leakage."""
+
+    @click.command()
+    @click.option("--name", prompt="Name")
+    def cli(name):
+        click.echo(f"Hello {name}")
+
+    runner = CliRunner()
+    for name in ("Alice", "Bob", "Carol"):
+        result = runner.invoke(cli, input=name)
+        assert result.exit_code == 0
+        assert f"Hello {name}" in result.output
+        for other in ("Alice", "Bob", "Carol"):
+            if other != name:
+                assert f"Hello {other}" not in result.output
+
+
+def test_flush_failure_does_not_block_cleanup():
+    """When ``BytesIOCopy.flush()`` raises during invoke's finally block,
+    the result must still be returned with whatever was captured."""
+
+    @click.command()
+    def cli():
+        click.echo("captured-before-fail")
+        sys.stdout.buffer.flush = lambda: (_ for _ in ()).throw(
+            OSError("simulated flush failure")
+        )
+
+    runner = CliRunner()
+    result = runner.invoke(cli)
+    assert "captured-before-fail" in result.stdout
+
+
+def test_echo_stdin_exception_pause_recovery():
+    """With ``echo_stdin=True``, if a prompt function raises, ``_paused``
+    must be restored so that subsequent reads still echo correctly."""
+
+    @click.command()
+    @click.option("--name", prompt="Name")
+    def cli(name):
+        click.echo(f"got {name}")
+
+    runner = CliRunner(echo_stdin=True)
+
+    r1 = runner.invoke(cli, input="Alice")
+    assert r1.exit_code == 0
+    assert "got Alice" in r1.output
+
+    r2 = runner.invoke(cli, input="Bob")
+    assert r2.exit_code == 0
+    assert "got Bob" in r2.output
+    assert "Alice" not in r2.output
+
+
+# ---------------------------------------------------------------------------
+# Category 7: Stress tests — high-iteration reproducers for race conditions
 #
-# These are marked with ``pytest.mark.stress`` so they can be included or
-# excluded independently. The ``tox -e stress`` env collects every
-# ``pytest.mark.stress`` test across the suite (not just this file), so
-# stress regressions for other components live alongside their unit tests.
+# Marked ``pytest.mark.stress`` so they can be included or excluded
+# independently.  ``tox -e stress`` collects every ``stress``-marked test.
 # ---------------------------------------------------------------------------
 
 

@@ -73,8 +73,10 @@ def _pause_echo(stream: EchoingStdin | None) -> cabc.Generator[None]:
         yield
     else:
         stream._paused = True
-        yield
-        stream._paused = False
+        try:
+            yield
+        finally:
+            stream._paused = False
 
 
 class _FDCapture:
@@ -582,6 +584,13 @@ class CliRunner:
                         pass
                 else:
                     os.environ[key] = value
+
+            for _stream in (sys.stdout, sys.stderr):
+                try:
+                    _stream.flush()
+                except Exception:
+                    pass
+
             sys.stdout = old_stdout
             sys.stderr = old_stderr
             sys.stdin = old_stdin
@@ -709,15 +718,27 @@ class CliRunner:
                 exit_code = 1
                 exc_info = sys.exc_info()
             finally:
-                sys.stdout.flush()
-                sys.stderr.flush()
+                try:
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+                try:
+                    sys.stderr.flush()
+                except Exception:
+                    pass
 
                 # Stop fd capture and merge the captured bytes into
                 # the stdout/stderr BytesIO streams. BytesIOCopy mirrors
                 # those writes into outstreams[2] automatically.
                 if cap_out is not None and cap_err is not None:
-                    fd_out = cap_out.stop()
-                    fd_err = cap_err.stop()
+                    try:
+                        fd_out = cap_out.stop()
+                    except Exception:
+                        fd_out = b""
+                    try:
+                        fd_err = cap_err.stop()
+                    except Exception:
+                        fd_err = b""
                     if fd_out:
                         outstreams[0].write(fd_out)
                     if fd_err:
